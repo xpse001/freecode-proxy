@@ -59,6 +59,18 @@ func decodeObject(raw []byte) (map[string]any, error) {
 	return obj, nil
 }
 
+// maxErrorLogBytes 是非 2xx 响应体写入日志的最大字节数，超出部分不读入日志。
+const maxErrorLogBytes = 4 << 10
+
+// oneLine 把响应体整理成适合单行日志的文本：折叠空白并截断到 500 个字符。
+func oneLine(b []byte) string {
+	s := strings.Join(strings.Fields(string(b)), " ")
+	if r := []rune(s); len(r) > 500 {
+		s = string(r[:500]) + "…"
+	}
+	return s
+}
+
 // normalizePath 归一化请求路径，兼容客户端自动拼接 /v1 的各种写法：
 //   - 去掉末尾斜杠；
 //   - 折叠重复的 /v1 前缀（/v1/v1/messages → /v1/messages）；

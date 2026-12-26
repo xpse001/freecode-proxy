@@ -27,7 +27,7 @@ func New() *Client {
 			Proxy:              nil, // 只连本机中继，不走系统代理
 			DisableCompression: true,
 			DialContext: (&net.Dialer{
-				Timeout:   10 * time.Second,
+				Timeout:   30 * time.Second,
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
 		},

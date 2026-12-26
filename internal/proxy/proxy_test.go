@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -406,6 +407,38 @@ func TestHandleMessages(t *testing.T) {
 		}
 		if !strings.Contains(rec.Body.String(), "无法连接 freecode 本机中继") {
 			t.Fatalf("body = %s", rec.Body.String())
+		}
+	})
+
+	t.Run("non-2xx upstream body is logged and passed through", func(t *testing.T) {
+		const errBody = `{"type":"error","error":{"type":"overloaded_error","message":"Free Code couldn't complete this request right now. Try again in 5 seconds."}}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			w.Header().Set("content-type", "application/json")
+			w.Header().Set("X-Freecode-Request-Id", "req-529")
+			w.WriteHeader(529)
+			io.WriteString(w, errBody)
+		}))
+		defer srv.Close()
+		writeTempConfig(t, fmt.Sprintf(`{"providers":{"freecode":{"settings":{"baseURL":"%s/v1","apiKey":"k"}}}}`, srv.URL))
+
+		var logBuf bytes.Buffer
+		old := log.Writer()
+		log.SetOutput(&logBuf)
+		defer log.SetOutput(old)
+
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+		rec := httptest.NewRecorder()
+		newServer().handleMessages(rec, req)
+
+		if rec.Code != 529 {
+			t.Fatalf("code = %d, want 529", rec.Code)
+		}
+		if rec.Body.String() != errBody {
+			t.Fatalf("body = %q, want upstream error body passed through unchanged", rec.Body.String())
+		}
+		logged := logBuf.String()
+		if !strings.Contains(logged, "上游错误 529") || !strings.Contains(logged, "request-id=req-529") || !strings.Contains(logged, "overloaded_error") {
+			t.Fatalf("log = %q, want upstream error body logged", logged)
 		}
 	})
 }

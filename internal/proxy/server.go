@@ -144,16 +144,35 @@ func (s *Server) handleMessages(w http.ResponseWriter, req *http.Request) {
 
 	// 10. 逐块回写响应体并立即 Flush，保证 SSE 流式输出不被缓冲。
 	flusher, _ := w.(http.Flusher)
+	writeChunk := func(p []byte) bool {
+		if _, werr := w.Write(p); werr != nil {
+			return false
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return true
+	}
+	// 非 2xx 响应：错误体通常是一小段 JSON（如 529 的 overloaded_error），
+	// 先读最多 4KB 记一行日志，再原样回写给客户端，方便排查上游错误原因。
+	clientGone := false
+	if upstream.StatusCode >= 400 {
+		head, _ := io.ReadAll(io.LimitReader(upstream.Body, maxErrorLogBytes))
+		if len(head) > 0 {
+			rid := upstream.Header.Get("X-Freecode-Request-Id")
+			if rid != "" {
+				log.Printf("[proxy] 上游错误 %d (request-id=%s): %s", upstream.StatusCode, rid, oneLine(head))
+			} else {
+				log.Printf("[proxy] 上游错误 %d: %s", upstream.StatusCode, oneLine(head))
+			}
+			clientGone = !writeChunk(head)
+		}
+	}
 	buf := make([]byte, 32*1024)
-	for {
+	for !clientGone {
 		n, rerr := upstream.Body.Read(buf)
-		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				break
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
+		if n > 0 && !writeChunk(buf[:n]) {
+			break
 		}
 		if rerr != nil {
 			if rerr != io.EOF && req.Context().Err() == nil {
