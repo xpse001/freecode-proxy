@@ -16,6 +16,7 @@
 | --- | --- |
 | `dist/freecode-proxy.exe` | 代理本体（Go 编译的单文件可执行程序，**推荐**，无需任何运行时；构建产物，不入库） |
 | `freecode-proxy.go` | Go 源码（标准库实现，`go.mod` 无第三方依赖） |
+| `freecode-proxy_test.go` | Go 单元测试（`go test ./...`） |
 | `node/freecode-proxy.mjs` | 同功能的 Node.js 实现（零依赖，需要 Node），作为参考实现保留 |
 | `start-freecode-proxy.cmd` | Windows 启动脚本，自动拉起 freecode 后再启动代理（优先用 exe） |
 | `scripts/build.cmd` | Go 版构建脚本：编译到 `dist/freecode-proxy.exe` 并注入版本号 |
@@ -69,6 +70,14 @@ go build -trimpath -ldflags "-s -w" -o dist\freecode-proxy.exe .
 ```
 
 产物约 7.7MB，仅依赖 Go 标准库。交叉编译示例：`GOOS=linux GOARCH=amd64 go build -o dist/freecode-proxy .`
+
+### 运行测试
+
+```bat
+go test ./...
+```
+
+覆盖模型名归一化、路径归一化、会话 ID 生成、图片改写、配置加载与热重读，以及 `/v1/messages`、`/v1/messages/count_tokens`、`/v1/models`、`/health` 的处理逻辑（用 `httptest` 模拟中继，不需要启动 freecode）。
 
 验证是否可用：
 
