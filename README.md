@@ -1,14 +1,21 @@
 # freecode-proxy 接入说明
 
-把 **Anthropic Messages API** 请求转发到 freecode 桌面端的本机中继，让任何支持 Anthropic 协议的工具复用 freecode 的模型额度。
+> [!IMPORTANT]
+> **这个项目是干什么的**
+>
+> freecode-proxy 是一个**本机 HTTP 代理**：把 **Anthropic Messages API** 请求转发到 freecode 桌面端的本机中继，让任何支持 Anthropic 协议的工具（Claude Code、Cline、Roo Code、Cherry Studio、Anthropic SDK 等）都能复用 freecode 桌面端已登录账号的模型额度。
+>
+> **有什么用**
+> - **统一入口**：把 freecode 的模型能力变成标准 Anthropic API 端点 `http://127.0.0.1:8787`，客户端只要把 base URL 指过来、API Key 随便填一个非空值即可接入。
+> - **免 API Key**：代理自身不持有凭证，每次请求都从 freecode 的本地配置读取中继地址与 `relayKey`，自动注入 `Authorization: Bearer <relayKey>`。
+> - **开箱即用的兼容处理**：模型名归一化（未知模型自动降级到默认模型）、会话 ID 自动派生（同一段对话归到同一会话）、base64 图片自动上传改写为 URL、配置热重读（freecode 重启换端口不用重启代理）。
+> - **仅限本机使用**：默认只监听 `127.0.0.1`，不校验入站 API Key，**不要暴露到公网**。
 
 ```
 你的 Agent / SDK  ──►  http://127.0.0.1:8787  ──►  freecode 本机中继 (/v1)  ──►  模型
                     dist/freecode-proxy.exe       从 freecode 配置自动读取
                   （或 node/freecode-proxy.mjs）  baseURL + relayKey
 ```
-
-代理自身不持有任何凭证：每次请求都从 freecode 的本地配置里读取中继地址与 `relayKey`，并自动注入 `Authorization: Bearer <relayKey>`。
 
 ## 目录内容
 
@@ -35,7 +42,7 @@
 
 1. Go 版：无需任何运行时，直接运行 `dist/freecode-proxy.exe`。
 2. Node 版：Node.js ≥ 18（实测 v24.13.0），`node` 在 PATH 中。
-3. freecode 桌面端已安装并完成登录（未登录时中继不会就绪）。
+3. freecode 桌面端已安装并完成登录（未登录时中继不会就绪）。 https://freecode.sh
 
 ## 快速开始
 
