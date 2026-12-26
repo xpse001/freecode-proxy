@@ -13,17 +13,17 @@ if not defined GO (
   exit /b 1
 )
 
-rem ---- 版本号：第一个参数 > git describe > dev ----
+rem ---- 版本号：第一个参数 > git describe > v1.0.0 ----
 set "VERSION=%~1"
 if not defined VERSION (
   for /f "delims=" %%v in ('git describe --tags --always --dirty 2^>nul') do set "VERSION=%%v"
 )
-if not defined VERSION set "VERSION=dev"
+if not defined VERSION set "VERSION=v1.0.0"
 
 if not exist "dist" mkdir "dist"
 
 echo [构建] freecode-proxy %VERSION% -^> dist\freecode-proxy.exe
-"%GO%" build -trimpath -ldflags "-s -w -X main.version=%VERSION%" -o "dist\freecode-proxy.exe" .
+"%GO%" build -trimpath -ldflags "-s -w -X main.version=%VERSION%" -o "dist\freecode-proxy.exe" ./cmd/freecode-proxy
 if errorlevel 1 (
   echo [错误] 构建失败。
   exit /b 1

@@ -15,12 +15,17 @@
 | 路径 | 作用 |
 | --- | --- |
 | `dist/freecode-proxy.exe` | 代理本体（Go 编译的单文件可执行程序，**推荐**，无需任何运行时；构建产物，不入库） |
-| `freecode-proxy.go` | Go 源码（标准库实现，`go.mod` 无第三方依赖） |
-| `freecode-proxy_test.go` | Go 单元测试（`go test ./...`） |
+| `cmd/freecode-proxy/` | Go 入口：参数解析、依赖装配、监听与优雅退出 |
+| `httpclient/` | 公共 HTTP 请求工具（`Client` / `New` / `NewRequest` / `Do`），模块顶层包，可被外部项目 import |
+| `internal/config/` | 配置路径、读取、mtime 缓存、本机中继校验 |
+| `internal/model/` | 内置模型清单、模型名归一化 |
+| `internal/conversation/` | 会话 ID 派生与首次出现时间存储 |
+| `internal/media/` | base64 图片上传与改写 |
+| `internal/proxy/` | HTTP 处理器、路由与入站响应工具 |
 | `node/freecode-proxy.mjs` | 同功能的 Node.js 实现（零依赖，需要 Node），作为参考实现保留 |
 | `start-freecode-proxy.cmd` | Windows 启动脚本，自动拉起 freecode 后再启动代理（优先用 exe） |
 | `scripts/build.cmd` | Go 版构建脚本：编译到 `dist/freecode-proxy.exe` 并注入版本号 |
-| `go.mod` | Go 模块定义，仅用于编译 |
+| `go.mod` | Go 模块定义（`module freecode-proxy`），零第三方依赖 |
 | `.gitignore` | 忽略 `dist/`、`.idea/`、`.screenshots/` |
 | `README.md` | 本说明 |
 
@@ -61,15 +66,15 @@ start-freecode-proxy.cmd --port 9000
 scripts\build.cmd
 ```
 
-脚本会定位 Go 工具链（PATH 或 `C:\Program Files\Go\bin`）、把产物输出到 `dist\freecode-proxy.exe`，并注入版本号（优先取第一个参数，否则 `git describe --tags --always --dirty`，再否则 `dev`）。查看版本：`dist\freecode-proxy.exe --version`。
+脚本会定位 Go 工具链（PATH 或 `C:\Program Files\Go\bin`）、把产物输出到 `dist\freecode-proxy.exe`，并注入版本号（优先取第一个参数，否则 `git describe --tags --always --dirty`，再否则 `v1.0.0`）。查看版本：`dist\freecode-proxy.exe --version`。
 
 也可以手动编译：
 
 ```bat
-go build -trimpath -ldflags "-s -w" -o dist\freecode-proxy.exe .
+go build -trimpath -ldflags "-s -w" -o dist\freecode-proxy.exe ./cmd/freecode-proxy
 ```
 
-产物约 7.7MB，仅依赖 Go 标准库。交叉编译示例：`GOOS=linux GOARCH=amd64 go build -o dist/freecode-proxy .`
+产物约 7.7MB，仅依赖 Go 标准库。交叉编译示例：`GOOS=linux GOARCH=amd64 go build -o dist/freecode-proxy ./cmd/freecode-proxy`
 
 ### 运行测试
 
@@ -77,7 +82,7 @@ go build -trimpath -ldflags "-s -w" -o dist\freecode-proxy.exe .
 go test ./...
 ```
 
-覆盖模型名归一化、路径归一化、会话 ID 生成、图片改写、配置加载与热重读，以及 `/v1/messages`、`/v1/messages/count_tokens`、`/v1/models`、`/health` 的处理逻辑（用 `httptest` 模拟中继，不需要启动 freecode）。
+各包测试：`internal/config`（配置加载与热重读）、`internal/model`（模型归一化）、`internal/conversation`（会话 ID）、`internal/media`（图片改写）、`internal/proxy`（处理器与路径归一化）、`httpclient`（传输配置与请求头注入）、`cmd/freecode-proxy`（参数辅助函数）。用 `httptest` 模拟中继，不需要启动 freecode。
 
 验证是否可用：
 
