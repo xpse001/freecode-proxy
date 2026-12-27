@@ -83,7 +83,7 @@ func TestRewriteImages(t *testing.T) {
 
 		relay := &config.Relay{Origin: srv.URL, APIKey: "test-key"}
 		body := newBody("image/png", b64)
-		RewriteImages(context.Background(), httpclient.New(), relay, "ses_test", body)
+		RewriteImages(context.Background(), &RelayUploader{Client: httpclient.New(), Relay: relay}, "ses_test", body)
 		if !putCalled {
 			t.Fatal("expected PUT upload after HEAD 404")
 		}
@@ -108,7 +108,7 @@ func TestRewriteImages(t *testing.T) {
 
 		relay := &config.Relay{Origin: srv.URL, APIKey: "k"}
 		body := newBody("image/jpeg", b64)
-		RewriteImages(context.Background(), httpclient.New(), relay, "ses_test", body)
+		RewriteImages(context.Background(), &RelayUploader{Client: httpclient.New(), Relay: relay}, "ses_test", body)
 		if putCalled {
 			t.Fatal("PUT should not be called when HEAD hits")
 		}
@@ -126,7 +126,7 @@ func TestRewriteImages(t *testing.T) {
 
 		relay := &config.Relay{Origin: srv.URL, APIKey: "k"}
 		body := newBody("image/png", b64)
-		RewriteImages(context.Background(), httpclient.New(), relay, "ses_test", body)
+		RewriteImages(context.Background(), &RelayUploader{Client: httpclient.New(), Relay: relay}, "ses_test", body)
 		src := imageSource(t, body)
 		if src["type"] != "base64" || src["data"] != b64 {
 			t.Fatalf("source = %#v, want original base64", src)
@@ -147,7 +147,7 @@ func TestRewriteImages(t *testing.T) {
 			{"image/png", ""},
 		} {
 			body := newBody(tc.mime, tc.data)
-			RewriteImages(context.Background(), httpclient.New(), relay, "ses_test", body)
+			RewriteImages(context.Background(), &RelayUploader{Client: httpclient.New(), Relay: relay}, "ses_test", body)
 			src := imageSource(t, body)
 			if src["type"] != "base64" {
 				t.Errorf("mime=%s data=%q: source changed: %#v", tc.mime, tc.data, src)

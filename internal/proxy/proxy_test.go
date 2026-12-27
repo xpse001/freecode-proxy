@@ -2,6 +2,10 @@ package proxy
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,12 +14,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"freecode-proxy/httpclient"
 	"freecode-proxy/internal/config"
 	"freecode-proxy/internal/conversation"
+	"freecode-proxy/internal/direct"
 	"freecode-proxy/internal/model"
 )
 
@@ -439,6 +446,145 @@ func TestHandleMessages(t *testing.T) {
 		logged := logBuf.String()
 		if !strings.Contains(logged, "上游错误 529") || !strings.Contains(logged, "request-id=req-529") || !strings.Contains(logged, "overloaded_error") {
 			t.Fatalf("log = %q, want upstream error body logged", logged)
+		}
+	})
+}
+
+// writeOwnCredential 在临时 HOME 下写入独立凭据文件，供直连模式测试使用。
+func writeOwnCredential(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := (key.Curve.Params().BitSize + 7) / 8
+	x := make([]byte, size)
+	key.X.FillBytes(x)
+	y := make([]byte, size)
+	key.Y.FillBytes(y)
+	d := make([]byte, size)
+	key.D.FillBytes(d)
+	enc := base64.RawURLEncoding.EncodeToString
+	cred := fmt.Sprintf(`{"refreshToken":"rt_test","dpopPrivateJwk":{"kty":"EC","crv":"P-256","x":"%s","y":"%s","d":"%s"}}`,
+		enc(x), enc(y), enc(d))
+	dir := filepath.Join(home, ".freecode-direct")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "credentials.json"), []byte(cred), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDirectMode(t *testing.T) {
+	writeOwnCredential(t)
+
+	var gotBody map[string]any
+	var gotHeaders http.Header
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/api/auth/freecode/time":
+			w.Header().Set("x-freecode-server-time", strconv.FormatInt(time.Now().UnixMilli(), 10))
+			w.WriteHeader(http.StatusOK)
+		case "/api/auth/oauth2/token":
+			w.Header().Set("content-type", "application/json")
+			io.WriteString(w, `{"access_token":"at_test","expires_in":3600}`)
+		case "/api/workspace/funded-models":
+			w.Header().Set("content-type", "application/json")
+			io.WriteString(w, `{"defaultModel":"free","models":[{"id":"free","label":"DeepSeek 4.1 Flash 12-14"}]}`)
+		case "/api/workspace/inference/v1/messages":
+			gotHeaders = req.Header.Clone()
+			raw, _ := io.ReadAll(req.Body)
+			gotBody, _ = decodeObject(raw)
+			w.Header().Set("content-type", "text/event-stream")
+			w.Header().Set("X-Freecode-Request-Id", "req-direct")
+			io.WriteString(w, "data: {\"type\":\"message_stop\"}\n\n")
+		default:
+			t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer apiSrv.Close()
+
+	s := newServer()
+	s.EnableMedia = false
+	s.Direct = direct.New(direct.Options{OwnLogin: true, AuthOrigin: apiSrv.URL, APIOrigin: apiSrv.URL})
+
+	t.Run("messages forwards to direct api", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"unknown-model","messages":[{"role":"user","content":"hi"}]}`))
+		rec := httptest.NewRecorder()
+		s.handleMessages(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("code = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		if ct := rec.Header().Get("content-type"); ct != "text/event-stream" {
+			t.Errorf("content-type = %q", ct)
+		}
+		if rec.Header().Get("X-Freecode-Request-Id") != "req-direct" {
+			t.Errorf("X-Freecode-Request-Id = %q", rec.Header().Get("X-Freecode-Request-Id"))
+		}
+		if !strings.Contains(rec.Body.String(), "message_stop") {
+			t.Errorf("body = %q", rec.Body.String())
+		}
+		if got := gotHeaders.Get("authorization"); got != "DPoP at_test" {
+			t.Errorf("upstream authorization = %q", got)
+		}
+		if gotHeaders.Get("dpop") == "" {
+			t.Error("upstream dpop header is empty")
+		}
+		if got := gotHeaders.Get("x-freecode-surface"); got != "desktop" {
+			t.Errorf("x-freecode-surface = %q", got)
+		}
+		if gotHeaders.Get("x-freecode-conversation") == "" {
+			t.Error("upstream x-freecode-conversation is empty")
+		}
+		if gotHeaders.Get("x-freecode-conversation-created-at") == "" {
+			t.Error("upstream x-freecode-conversation-created-at is empty")
+		}
+		if gotBody["model"] != "freecode/free" {
+			t.Errorf("upstream model = %v, want default freecode/free", gotBody["model"])
+		}
+		if gotBody["max_tokens"] != json.Number("8192") {
+			t.Errorf("upstream max_tokens = %v, want 8192", gotBody["max_tokens"])
+		}
+	})
+
+	t.Run("models come from funded-models", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		s.handleModels(rec)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("code = %d", rec.Code)
+		}
+		var got struct {
+			Data []apiModel `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Data) != 1 || got.Data[0].ID != "freecode/free" || got.Data[0].DisplayName != "DeepSeek 4.1 Flash 12-14" {
+			t.Fatalf("models = %+v", got.Data)
+		}
+	})
+
+	t.Run("health reports direct mode", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		s.handleHealth(rec)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("code = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var got map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got["ok"] != true || got["mode"] != "direct" {
+			t.Fatalf("health = %v", got)
+		}
+		if got["defaultModel"] != "freecode/free" {
+			t.Fatalf("defaultModel = %v", got["defaultModel"])
 		}
 	})
 }

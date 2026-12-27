@@ -1,6 +1,13 @@
-// freecode-proxy — 把 Anthropic Messages API 请求转发到 freecode 桌面端的本机中继（Go 版）。
+// freecode-proxy — 把 Anthropic Messages API 请求转发到 freecode 桌面端的本机中继或直连 api.freecode.sh（Go 版）。
 //
-// 请求链路：
+// 请求链路（默认直连模式）：
+//
+//	客户端 ──► freecode-proxy ──► https://api.freecode.sh ──► 模型
+//
+// 直连模式默认开启，不依赖 freecode 桌面端：解密 freecode 的 session.json 复用登录凭据
+// （或 --own-login 用独立凭据文件），自己完成 DPoP 签名、机器指纹与令牌刷新，直接调用 api.freecode.sh。
+//
+// 中继模式（--relay、--direct=false 或 FREECODE_PROXY_DIRECT=0）：
 //
 //	客户端 ──► freecode-proxy ──► freecode 本机中继 (/v1) ──► 模型
 //
@@ -9,17 +16,17 @@
 //
 // 提供的端点：
 //
-//	POST /v1/messages              转发到中继（流式 SSE 原样透传）
+//	POST /v1/messages              转发到中继或直连 api.freecode.sh（流式 SSE 原样透传）
 //	POST /v1/messages/count_tokens 本地粗估 input_tokens，不调用上游
-//	GET  /v1/models                模型列表（优先读 freecode 配置，读不到用内置列表）
-//	GET  /health                   配置路径、中继信息与连通性
+//	GET  /v1/models                模型列表（直连模式读 funded-models，中继模式读 freecode 配置）
+//	GET  /health                   配置/凭据信息与连通性
 //
 // 代码组织：本文件只负责参数解析、依赖装配、监听与优雅退出；
-// 具体逻辑在 httpclient/（公共 HTTP 客户端）与 internal/（config、model、conversation、media、proxy）。
+// 具体逻辑在 httpclient/（公共 HTTP 客户端）与 internal/（config、model、conversation、media、direct、proxy）。
 //
 // 用法:
 //
-//	freecode-proxy.exe [--port 8787] [--host 127.0.0.1] [--model freecode/free]
+//	freecode-proxy.exe [--port 8787] [--host 127.0.0.1] [--model freecode/free] [--relay] [--own-login] [--debug]
 //
 // 环境变量:
 //
@@ -27,7 +34,8 @@
 //	FREECODE_PROXY_HOST     监听地址（默认 127.0.0.1）
 //	FREECODE_PROXY_MODEL    强制覆盖请求里的 model
 //	FREECODE_PROXY_MEDIA    设为 0 关闭 base64 图片上传改写（默认开启）
-//	FREECODE_PROXY_CONFIG   覆盖 freecode 配置文件路径（默认自动定位）
+//	FREECODE_PROXY_CONFIG   覆盖 freecode 配置文件路径（默认自动定位，仅中继模式）
+//	FREECODE_PROXY_DIRECT   设为 0 切回中继模式（默认直连）
 //	FREECODE_HOME           同 freecode 运行时，覆盖数据根目录
 package main
 
@@ -49,6 +57,7 @@ import (
 	"freecode-proxy/httpclient"
 	"freecode-proxy/internal/config"
 	"freecode-proxy/internal/conversation"
+	"freecode-proxy/internal/direct"
 	"freecode-proxy/internal/proxy"
 )
 
@@ -61,25 +70,33 @@ func main() {
 	fs.SetOutput(os.Stdout)
 	port := fs.Int("port", atoiOr(envOr("FREECODE_PROXY_PORT", "8787"), 8787), "监听端口（默认 8787，或 FREECODE_PROXY_PORT）")
 	host := fs.String("host", envOr("FREECODE_PROXY_HOST", "127.0.0.1"), "监听地址（默认 127.0.0.1，或 FREECODE_PROXY_HOST）")
-	modelFlag := fs.String("model", "", "强制覆盖请求里的 model（默认按 freecode 配置里的模型列表透传，未知模型映射为默认模型）")
+	modelFlag := fs.String("model", "", "强制覆盖请求里的 model（默认按模型列表透传，未知模型映射为默认模型）")
+	directFlag := fs.Bool("direct", directDefault(), "直连模式（默认开启）：不依赖 freecode 桌面端，直接调用 api.freecode.sh；--direct=false 切回中继模式")
+	relayFlag := fs.Bool("relay", false, "中继模式：转发到 freecode 桌面端的本机中继（等同 --direct=false）")
+	ownLogin := fs.Bool("own-login", false, "直连模式下使用独立凭据文件 ~/.freecode-direct/credentials.json（默认复用 freecode 的 session.json）")
+	debug := fs.Bool("debug", false, "直连模式打印调试日志（不含凭据）")
 	showVersion := fs.Bool("version", false, "显示版本号")
 	fs.Usage = func() {
-		fmt.Print(`freecode-proxy — Anthropic Messages API -> freecode 本机中继
+		fmt.Print(`freecode-proxy — Anthropic Messages API -> 直连 api.freecode.sh（默认）/ freecode 本机中继
 
 用法: freecode-proxy [选项]
 
 选项:
   --port <n>     监听端口（默认 8787，或 FREECODE_PROXY_PORT）
   --host <addr>  监听地址（默认 127.0.0.1，或 FREECODE_PROXY_HOST）
-  --model <id>   强制覆盖请求里的 model（默认按 freecode 配置里的模型列表透传，未知模型映射为默认模型）
+  --model <id>   强制覆盖请求里的 model（默认按模型列表透传，未知模型映射为默认模型）
+  --direct       直连模式（默认开启）：不依赖 freecode 桌面端，直接调用 api.freecode.sh；--direct=false 切回中继模式
+  --relay        中继模式：转发到 freecode 桌面端的本机中继（等同 --direct=false）
+  --own-login    直连模式下使用独立凭据文件 ~/.freecode-direct/credentials.json
+  --debug        直连模式打印调试日志（不含凭据）
   --version      显示版本号
   -h, --help     显示帮助
 
 端点:
-  POST /v1/messages              转发到 freecode 中继（流式 SSE 原样透传）
+  POST /v1/messages              转发到 freecode 中继或直连 api.freecode.sh（流式 SSE 原样透传）
   POST /v1/messages/count_tokens 本地估算 input_tokens
-  GET  /v1/models                列出内置模型
-  GET  /health                   查看中继配置与连通性
+  GET  /v1/models                列出可用模型
+  GET  /health                   查看配置/凭据与连通性
 `)
 	}
 	if err := fs.Parse(os.Args[1:]); err != nil {
@@ -111,6 +128,15 @@ func main() {
 		ForceModel:  forceModel,
 		EnableMedia: enableMedia,
 	}
+	var directClient *direct.Client
+	if resolveDirectMode(*directFlag, *relayFlag) {
+		directClient = direct.New(direct.Options{OwnLogin: *ownLogin, Debug: *debug})
+		if err := directClient.Init(); err != nil {
+			log.Printf("直连模式初始化失败: %v（需要中继模式请加 --relay）", err)
+			os.Exit(1)
+		}
+		srv.Direct = directClient
+	}
 
 	// 监听端口；被占用时给出明确提示。
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
@@ -127,18 +153,23 @@ func main() {
 	// 只设 ReadHeaderTimeout，不设读写总超时，避免截断长连接上的 SSE 流。
 	httpSrv := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 
-	// 启动信息：监听地址、配置路径、中继地址与掩码后的 relayKey。
+	// 启动信息：监听地址、配置路径、中继地址与掩码后的 relayKey（直连模式显示凭据来源）。
 	fmt.Printf("freecode-proxy 已启动: http://%s\n", addr)
-	fmt.Printf("配置文件: %s\n", config.Path())
-	if r, err := loader.Load(); err == nil {
-		masked := "***"
-		if len(r.APIKey) > 12 {
-			masked = r.APIKey[:6] + "…" + r.APIKey[len(r.APIKey)-4:]
-		}
-		fmt.Printf("中继地址: %s\n", r.BaseURL)
-		fmt.Printf("已读取 relayKey: %s（转发时自动带 Authorization: Bearer <relayKey>）\n", masked)
+	if directClient != nil {
+		fmt.Printf("模式: 直连 api.freecode.sh（不依赖 freecode 桌面端）\n")
+		fmt.Printf("凭据来源: %s\n", directClient.CredentialSource())
 	} else {
-		log.Printf("[warn] %v", err)
+		fmt.Printf("配置文件: %s\n", config.Path())
+		if r, err := loader.Load(); err == nil {
+			masked := "***"
+			if len(r.APIKey) > 12 {
+				masked = r.APIKey[:6] + "…" + r.APIKey[len(r.APIKey)-4:]
+			}
+			fmt.Printf("中继地址: %s\n", r.BaseURL)
+			fmt.Printf("已读取 relayKey: %s（转发时自动带 Authorization: Bearer <relayKey>）\n", masked)
+		} else {
+			log.Printf("[warn] %v", err)
+		}
 	}
 	fmt.Println("把其他框架的 Anthropic base URL 指向上面的地址，模型填 freecode/free，API Key 随便填。")
 
@@ -164,6 +195,16 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// directDefault 返回直连模式的默认值：默认开启，FREECODE_PROXY_DIRECT=0 时切回中继模式。
+func directDefault() bool {
+	return envOr("FREECODE_PROXY_DIRECT", "1") != "0"
+}
+
+// resolveDirectMode 决定是否启用直连模式：默认开启，--relay 或 --direct=false 切回中继模式。
+func resolveDirectMode(directFlag, relayFlag bool) bool {
+	return directFlag && !relayFlag
 }
 
 // atoiOr 把字符串解析为整数，失败时返回 def。

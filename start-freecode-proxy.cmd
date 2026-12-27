@@ -26,7 +26,15 @@ if /I "%ENGINE%"=="node" (
   )
 )
 
-rem ---- 定位 freecode 桌面端可执行文件 ----
+rem ---- 判断运行模式：默认直连（不依赖 freecode）；--relay / --direct=false / FREECODE_PROXY_DIRECT=0 为中继模式 ----
+set "RELAY_MODE="
+if /I "%ENGINE%"=="node" set "RELAY_MODE=1"
+if "%FREECODE_PROXY_DIRECT%"=="0" set "RELAY_MODE=1"
+echo %* | findstr /I /C:"--relay" >nul && set "RELAY_MODE=1"
+echo %* | findstr /I /C:"--direct=false" >nul && set "RELAY_MODE=1"
+if not defined RELAY_MODE goto proxy_start
+
+rem ---- 中继模式：定位 freecode 桌面端可执行文件 ----
 set "FREECODE_EXE="
 if exist "%LOCALAPPDATA%\Programs\freecode\freecode.exe" set "FREECODE_EXE=%LOCALAPPDATA%\Programs\freecode\freecode.exe"
 if not defined FREECODE_EXE if exist "%ProgramFiles%\freecode\freecode.exe" set "FREECODE_EXE=%ProgramFiles%\freecode\freecode.exe"
@@ -75,7 +83,8 @@ if /I "%ENGINE%"=="exe" (
 ) else (
   echo 启动 freecode-proxy.mjs ^(node^) ...
 )
-echo 提示: 代理运行期间请保持 freecode 桌面端不要退出。
+if defined RELAY_MODE echo 提示: 中继模式下代理运行期间请保持 freecode 桌面端不要退出。
+if not defined RELAY_MODE echo 提示: 默认直连模式不依赖 freecode 桌面端；需要中继模式请加 --relay。
 echo.
 
 if /I "%ENGINE%"=="exe" (

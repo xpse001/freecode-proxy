@@ -11,12 +11,14 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
 	"freecode-proxy/httpclient"
 	"freecode-proxy/internal/config"
 	"freecode-proxy/internal/conversation"
+	"freecode-proxy/internal/direct"
 	"freecode-proxy/internal/media"
 	"freecode-proxy/internal/model"
 )
@@ -31,6 +33,7 @@ type Server struct {
 	Convs       *conversation.Store // 会话首次出现时间存储
 	ForceModel  string              // 非空时强制覆盖所有请求的 model（--model 或 FREECODE_PROXY_MODEL）
 	EnableMedia bool                // 是否把 base64 图片上传到中继并改写为 url（FREECODE_PROXY_MEDIA != "0"）
+	Direct      *direct.Client      // 非空时启用直连模式：不依赖 freecode 桌面端，直接调用 api.freecode.sh
 }
 
 // Handler 返回组装好路由的 http.Handler。
@@ -60,7 +63,12 @@ func (s *Server) Handler() http.Handler {
 //	读中继配置 → 读请求体 → 归一化模型 → 计算会话 ID → 改写图片 → 转发到中继 → 流式回写响应
 //
 // 错误映射：配置缺失 503、请求体超限 413、非法 JSON 400、中继不可达 502。
+// 直连模式下改为调用 handleDirectMessages。
 func (s *Server) handleMessages(w http.ResponseWriter, req *http.Request) {
+	if s.Direct != nil {
+		s.handleDirectMessages(w, req)
+		return
+	}
 	// 1. 读取中继配置（带 mtime 缓存，freecode 重启后自动重读）。
 	r, err := s.Loader.Load()
 	if err != nil {
@@ -91,7 +99,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, req *http.Request) {
 	createdAt := s.Convs.CreatedAt(conversationID)
 	// 5. 可选：把 base64 图片上传到中继并改写为 url。
 	if s.EnableMedia {
-		media.RewriteImages(req.Context(), s.Client, r, conversationID, body)
+		media.RewriteImages(req.Context(), &media.RelayUploader{Client: s.Client, Relay: r}, conversationID, body)
 	}
 
 	// 6. 重新序列化后转发（map 键会按字典序输出，对 JSON 语义无影响）。
@@ -128,6 +136,63 @@ func (s *Server) handleMessages(w http.ResponseWriter, req *http.Request) {
 	}
 	defer upstream.Body.Close()
 
+	s.relayResponse(w, req, upstream, body["model"], conversationID, started)
+}
+
+// handleDirectMessages 是直连模式下的 POST /v1/messages：
+// 不读 freecode 配置、不连本机中继，直接用直连客户端调用 api.freecode.sh。
+func (s *Server) handleDirectMessages(w http.ResponseWriter, req *http.Request) {
+	raw, err := readBody(w, req)
+	if err != nil {
+		if isTooLarge(err) {
+			sendError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "请求体超过 16MB 限制")
+			return
+		}
+		sendError(w, http.StatusBadRequest, "invalid_request_error", "读取请求体失败")
+		return
+	}
+	body, err := decodeObject(raw)
+	if err != nil {
+		sendError(w, http.StatusBadRequest, "invalid_request_error", "请求体不是合法 JSON")
+		return
+	}
+
+	// 模型清单来自 funded-models（60 秒缓存），失败时回退到内置列表。
+	relay := &config.Relay{DefaultModel: "freecode/free", Models: model.Builtin}
+	if models, def, err := s.Direct.FundedModels(req.Context()); err == nil && len(models) > 0 {
+		relay.Models = make([]config.Model, 0, len(models))
+		for _, m := range models {
+			relay.Models = append(relay.Models, config.Model{ID: "freecode/" + m.ID, Label: m.Label})
+		}
+		if def != "" {
+			relay.DefaultModel = "freecode/" + strings.TrimPrefix(def, "freecode/")
+		}
+	}
+	model.Normalize(body, relay, s.ForceModel)
+	conversationID := conversation.For(req, body)
+	createdAt := s.Convs.CreatedAt(conversationID)
+	if s.EnableMedia {
+		media.RewriteImages(req.Context(), s.Direct, conversationID, body)
+	}
+
+	started := time.Now()
+	upstream, err := s.Direct.Messages(req.Context(), body, conversationID, createdAt)
+	if err != nil {
+		if req.Context().Err() != nil {
+			return // 客户端已断开
+		}
+		log.Printf("[proxy] 直连上游失败: %v", err)
+		sendError(w, http.StatusBadGateway, "api_error", fmt.Sprintf("直连 api.freecode.sh 失败: %v", err))
+		return
+	}
+	defer upstream.Body.Close()
+
+	s.relayResponse(w, req, upstream, body["model"], conversationID, started)
+}
+
+// relayResponse 把上游响应透传给客户端：状态码与关键响应头原样返回，
+// 响应体逐块回写并立即 Flush，保证 SSE 流式输出不被缓冲；最后记一条访问日志。
+func (s *Server) relayResponse(w http.ResponseWriter, req *http.Request, upstream *http.Response, modelName any, conversationID string, started time.Time) {
 	// 9. 透传上游的 content-type 与关键响应头，状态码原样返回。
 	ct := upstream.Header.Get("content-type")
 	if ct == "" {
@@ -183,7 +248,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, req *http.Request) {
 	}
 	// 11. 记录一条访问日志（模型、会话、状态码、耗时）。
 	log.Printf("[proxy] POST /v1/messages model=%v conv=%s -> %d (%dms)",
-		body["model"], conversationID, upstream.StatusCode, time.Since(started).Milliseconds())
+		modelName, conversationID, upstream.StatusCode, time.Since(started).Milliseconds())
 }
 
 // handleCountTokens 处理 POST /v1/messages/count_tokens。
@@ -227,10 +292,17 @@ type apiModel struct {
 }
 
 // handleModels 处理 GET /v1/models：优先返回 freecode 配置里的模型清单（补上 freecode/ 前缀），
-// 读不到配置或清单为空时回退到内置列表。
+// 读不到配置或清单为空时回退到内置列表；直连模式下改用 funded-models 的清单。
 func (s *Server) handleModels(w http.ResponseWriter) {
 	list := model.Builtin
-	if r, err := s.Loader.Load(); err == nil && len(r.Models) > 0 {
+	if s.Direct != nil {
+		if models, _, err := s.Direct.FundedModels(context.Background()); err == nil && len(models) > 0 {
+			list = make([]config.Model, 0, len(models))
+			for _, m := range models {
+				list = append(list, config.Model{ID: "freecode/" + m.ID, Label: m.Label})
+			}
+		}
+	} else if r, err := s.Loader.Load(); err == nil && len(r.Models) > 0 {
 		list = make([]config.Model, 0, len(r.Models))
 		for _, m := range r.Models {
 			list = append(list, config.Model{ID: "freecode/" + m.ID, Label: m.Label})
@@ -275,7 +347,19 @@ type healthResponse struct {
 
 // handleHealth 处理 GET /health：返回配置路径与中继信息，并实时探测中继的 /model-fallback
 // 判断是否连通（1.5 秒超时）。配置缺失时返回 503，其余情况返回 200。
+// 直连模式下返回凭据来源、API 地址与 funded-models 清单。
 func (s *Server) handleHealth(w http.ResponseWriter) {
+	if s.Direct != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		info := s.Direct.Health(ctx)
+		status := http.StatusOK
+		if ok, _ := info["ok"].(bool); !ok {
+			status = http.StatusServiceUnavailable
+		}
+		sendJSON(w, status, info)
+		return
+	}
 	info := healthResponse{OK: true, Config: config.Path()}
 	r, err := s.Loader.Load()
 	if err != nil {
