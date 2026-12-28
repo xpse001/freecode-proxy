@@ -63,7 +63,7 @@ func TestLiveTPMAttester(t *testing.T) {
 	}
 	att, err := newTPMAttester(tr)
 	if err != nil {
-		_ = tr.close()
+		_ = tr.Close()
 		t.Fatalf("prepare attester: %v", err)
 	}
 	defer att.Close()
@@ -90,18 +90,19 @@ func TestLiveTPMAttester(t *testing.T) {
 	if len(ak) < 2 || int(ak[0])<<8|int(ak[1]) != len(ak)-2 {
 		t.Fatalf("akPublic is not a TPM2B_PUBLIC")
 	}
-	if err := tpmValidateAKPublic(ak[2:]); err != nil {
-		t.Fatalf("AK validation: %v", err)
-	}
 	if os.Getenv("FREECODE_LIVE_ACTIVATE") == "1" {
 		// A structurally valid but fake credential blob: StartAuthSession,
 		// PolicySecret and ActivateCredential are all executed by the TPM. A
 		// real server blob is needed for success; a TPM integrity/value error
 		// from the final command shows the policy setup itself was accepted.
+		fakeTPM2B := func(body []byte) string {
+			wrapped := append([]byte{byte(len(body) >> 8), byte(len(body))}, body...)
+			return base64.StdEncoding.EncodeToString(wrapped)
+		}
 		_, actErr := att.Activate(deviceChallenge{
 			ChallengeID:     "local-selftest",
-			CredentialBlob:  base64.StdEncoding.EncodeToString(tpm2b(make([]byte, 32))),
-			EncryptedSecret: base64.StdEncoding.EncodeToString(tpm2b(make([]byte, 32))),
+			CredentialBlob:  fakeTPM2B(make([]byte, 32)),
+			EncryptedSecret: fakeTPM2B(make([]byte, 32)),
 		})
 		t.Logf("fake-blob activation reached final TPM check; err=%v", actErr)
 	}

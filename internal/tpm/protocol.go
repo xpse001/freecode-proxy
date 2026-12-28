@@ -2,8 +2,8 @@ package tpm
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
@@ -325,8 +325,8 @@ func akTemplate(uniqueX []byte) []byte {
 
 // tpmPublic 是 EK 公钥模板解析后的公钥。
 type tpmPublic struct {
-	rsa *rsa.PublicKey
-	ecc *ecdsa.PublicKey
+	rsa    *rsa.PublicKey
+	eccRaw []byte // P-256 未压缩点：0x04 || X || Y
 }
 
 // parseEKPublic 解析并校验 TPMT_PUBLIC（输入为 TPM2B_PUBLIC）是否符合 EK 模板。
@@ -409,12 +409,11 @@ func parseEKPublic(wrapped []byte) (*tpmPublic, error) {
 	if e.rest() != 0 {
 		return nil, &ResponseError{}
 	}
-	x := new(big.Int).SetBytes(xBytes)
-	y := new(big.Int).SetBytes(yBytes)
-	if !elliptic.P256().IsOnCurve(x, y) {
+	raw := concat([]byte{4}, xBytes, yBytes)
+	if _, err := ecdh.P256().NewPublicKey(raw); err != nil {
 		return nil, &ResponseError{}
 	}
-	out.ecc = &ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}
+	out.eccRaw = raw
 	return out, nil
 }
 
@@ -424,10 +423,14 @@ func certMatchesPublic(cert *x509.Certificate, pub *tpmPublic) bool {
 	case *rsa.PublicKey:
 		return pub.rsa != nil && key.E == pub.rsa.E && key.N.Cmp(pub.rsa.N) == 0
 	case *ecdsa.PublicKey:
-		if pub.ecc == nil || key.Curve.Params().Name != "P-256" {
+		if pub.eccRaw == nil || key.Curve.Params().Name != "P-256" {
 			return false
 		}
-		return key.X.Cmp(pub.ecc.X) == 0 && key.Y.Cmp(pub.ecc.Y) == 0
+		ep, err := key.ECDH()
+		if err != nil {
+			return false
+		}
+		return bytes.Equal(ep.Bytes(), pub.eccRaw)
 	default:
 		return false
 	}

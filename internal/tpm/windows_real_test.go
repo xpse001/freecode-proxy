@@ -11,6 +11,38 @@ import (
 	"time"
 )
 
+func TestValidCommandFilter(t *testing.T) {
+	allowed := []uint32{ccCreatePrimary, ccActivateCredential, ccNVRead, ccPolicySecret,
+		ccFlushContext, ccNVReadPublic, ccReadPublic, ccStartAuthSession}
+	for _, cc := range allowed {
+		cmd, err := buildCommand(cc, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !validCommand(cmd) {
+			t.Errorf("cc %d should be allowed", cc)
+		}
+		cmd[9]++ // 改成未知命令码
+		if validCommand(cmd) {
+			t.Errorf("unknown command for cc %d should be rejected", cc)
+		}
+	}
+	valid, _ := buildCommand(ccNVReadPublic, []uint32{1}, nil)
+	badTag := append([]byte(nil), valid...)
+	badTag[0] = 0x00
+	if validCommand(badTag) {
+		t.Error("bad tag should be rejected")
+	}
+	badSize := append([]byte(nil), valid...)
+	badSize[5]++
+	if validCommand(badSize) {
+		t.Error("size mismatch should be rejected")
+	}
+	if validCommand(make([]byte, 9)) || validCommand(make([]byte, maxCommandSize+1)) {
+		t.Error("length bounds should be enforced")
+	}
+}
+
 func openRealTransport(t *testing.T) Transport {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

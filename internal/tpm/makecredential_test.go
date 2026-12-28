@@ -13,16 +13,8 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
-	"math/big"
 	"testing"
 )
-
-// pad32 把 P-256 坐标补齐为 32 字节大端。
-func pad32(v *big.Int) []byte {
-	out := make([]byte, 32)
-	v.FillBytes(out)
-	return out
-}
 
 // kdfa 实现 TPM 2.0 的 KDFa（SHA-256）。label 自动补结尾 0x00。
 func kdfa(key []byte, label string, contextU, contextV []byte, bits int) []byte {
@@ -107,8 +99,13 @@ func makeCredential(enrollment Enrollment, credential []byte) (Challenge, error)
 		}
 		ephPub := ephemeral.PublicKey().Bytes() // 0x04 || x(32) || y(32)
 		x, y := ephPub[1:33], ephPub[33:65]
-		ekX, ekY := pad32(ek.X), pad32(ek.Y)
-		remote, err := ecdh.P256().NewPublicKey(concat([]byte{4}, ekX, ekY))
+		ekEncoded, err := ek.ECDH()
+		if err != nil {
+			return Challenge{}, err
+		}
+		ekRaw := ekEncoded.Bytes()
+		ekX := ekRaw[1:33]
+		remote, err := ecdh.P256().NewPublicKey(concat([]byte{4}, ekX, ekRaw[33:65]))
 		if err != nil {
 			return Challenge{}, err
 		}

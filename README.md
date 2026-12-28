@@ -35,7 +35,8 @@
 | `internal/model/` | 内置模型清单、模型名归一化 |
 | `internal/conversation/` | 会话 ID 派生与首次出现时间存储 |
 | `internal/media/` | base64 图片上传与改写（`Uploader` 接口：中继与直连两种实现） |
-| `internal/direct/` | 直连模式：凭据解密（DPAPI + OSCrypt v10）、DPoP 签名、机器指纹、令牌刷新、API 客户端、TPM 2.0 设备证明（`attest.go`、`tpm.go`、`tpm_windows.go`） |
+| `internal/direct/` | 直连模式：凭据解密（DPAPI + OSCrypt v10）、DPoP 签名、机器指纹、令牌刷新、API 客户端、设备证明网络交换（`attest.go`、`tpm_adapter.go`） |
+| `internal/tpm/` | TPM 2.0 设备证明核心：Windows TBS 直连传输、EK 选择、AK 创建、credential activation（Go 直接构造 TPM 命令） |
 | `internal/proxy/` | HTTP 处理器、路由与入站响应工具 |
 | `node/freecode-proxy.mjs` | 同功能的 Node.js 实现（零依赖，需要 Node），作为参考实现保留 |
 | `node/freecode-direct.mjs` | 直连模式的 Node.js 实现（含 `serve` 模式与 `--own-login` 设备码登录），Go 版直连的参考实现 |

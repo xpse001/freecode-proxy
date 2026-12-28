@@ -146,7 +146,7 @@ func (c *Client) AttestDevice(ctx context.Context) (string, error) {
 	}
 	att, err := newTPMAttester(transport)
 	if err != nil {
-		_ = transport.close()
+		_ = transport.Close()
 		c.reportAttestationOutcome(subject, checkID, "failure")
 		return "", err
 	}

@@ -99,20 +99,34 @@ func (t *tbsTransport) Submit(ctx context.Context, command []byte) ([]byte, erro
 	return response[:responseSize], nil
 }
 
-// Certificates 返回本机证书存储中的厂商 EK 证书（带 TCG EK 证书扩展密钥用法）。
+// Certificates 返回厂商 EK 证书：先查本机证书存储，找不到时回退到 Get-TpmEndorsementKeyInfo。
 func (t *tbsTransport) Certificates(ctx context.Context) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return localEKCertificates()
+	certs, err := localEKCertificates()
+	if err == nil && len(certs) > 0 {
+		return certs, nil
+	}
+	if psCerts, psErr := powershellEKCertificates(); psErr == nil && len(psCerts) > 0 {
+		return psCerts, nil
+	}
+	return certs, err
 }
 
-// CertificateChain 在本机 CA 存储中按签发者名称查找上级证书。
+// CertificateChain 在本机 CA 存储中按签发者名称查找上级证书；本地枚举失败时回退到 PowerShell。
 func (t *tbsTransport) CertificateChain(ctx context.Context, derBase64 string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return localCertificateChain(derBase64)
+	certs, err := localCertificateChain(derBase64)
+	if err != nil {
+		if psCerts, psErr := powershellCertificateChain(derBase64); psErr == nil {
+			return psCerts, nil
+		}
+		return nil, err
+	}
+	return certs, nil
 }
 
 // Close 调用 Tbsip_Context_Close 关闭 TBS 上下文。
