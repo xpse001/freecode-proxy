@@ -55,6 +55,7 @@ type Client struct {
 	clock       dpopClock
 	identityHdr string
 	installID   string
+	attestMu    sync.Mutex
 
 	modelsMu     sync.Mutex
 	modelsAt     time.Time
@@ -398,6 +399,25 @@ func (c *Client) Messages(ctx context.Context, body map[string]any, conversation
 		"x-freecode-conversation-created-at": strconv.FormatInt(createdAt, 10),
 		"x-freecode-surface":                 "desktop",
 		"x-freecode-desktop-funded-catalog":  "1",
+	}
+	resp, err := c.do(ctx, http.MethodPost, messagesPath, payload, "application/json", headers)
+	if err != nil || resp.StatusCode != http.StatusForbidden {
+		return resp, err
+	}
+	// Newer servers gate inference on a TPM-backed desktop device proof. When
+	// that gate fires, run the proof exchange once and resend if it succeeded.
+	head, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+	if !bytes.Contains(head, []byte(`"desktop_client_required"`)) {
+		resp.Body = io.NopCloser(bytes.NewReader(head))
+		return resp, nil
+	}
+	if c.debug {
+		log.Printf("[attest] 上游返回 desktop_client_required，尝试现场完成设备证明")
+	}
+	if !c.attestOnForbidden(ctx) {
+		resp.Body = io.NopCloser(bytes.NewReader(head))
+		return resp, nil
 	}
 	return c.do(ctx, http.MethodPost, messagesPath, payload, "application/json", headers)
 }

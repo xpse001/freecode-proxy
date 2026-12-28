@@ -36,6 +36,7 @@
 //	FREECODE_PROXY_MEDIA    设为 0 关闭 base64 图片上传改写（默认开启）
 //	FREECODE_PROXY_CONFIG   覆盖 freecode 配置文件路径（默认自动定位，仅中继模式）
 //	FREECODE_PROXY_DIRECT   设为 0 切回中继模式（默认直连）
+//	FREECODE_PROXY_ATTEST   直连模式设为 0 关闭 TPM 设备证明（默认开启）
 //	FREECODE_HOME           同 freecode 运行时，覆盖数据根目录
 package main
 
@@ -74,6 +75,7 @@ func main() {
 	directFlag := fs.Bool("direct", directDefault(), "直连模式（默认开启）：不依赖 freecode 桌面端，直接调用 api.freecode.sh；--direct=false 切回中继模式")
 	relayFlag := fs.Bool("relay", false, "中继模式：转发到 freecode 桌面端的本机中继（等同 --direct=false）")
 	ownLogin := fs.Bool("own-login", false, "直连模式下使用独立凭据文件 ~/.freecode-direct/credentials.json（默认复用 freecode 的 session.json）")
+	attestFlag := fs.Bool("attest", envOr("FREECODE_PROXY_ATTEST", "1") != "0", "直连模式下启用 Windows TPM 设备证明（device-attestation）；--attest=false 关闭")
 	debug := fs.Bool("debug", false, "直连模式打印调试日志（不含凭据）")
 	showVersion := fs.Bool("version", false, "显示版本号")
 	fs.Usage = func() {
@@ -88,6 +90,7 @@ func main() {
   --direct       直连模式（默认开启）：不依赖 freecode 桌面端，直接调用 api.freecode.sh；--direct=false 切回中继模式
   --relay        中继模式：转发到 freecode 桌面端的本机中继（等同 --direct=false）
   --own-login    直连模式下使用独立凭据文件 ~/.freecode-direct/credentials.json
+  --attest       直连模式下启用 Windows TPM 设备证明（默认开启；--attest=false 关闭）
   --debug        直连模式打印调试日志（不含凭据）
   --version      显示版本号
   -h, --help     显示帮助
@@ -129,6 +132,8 @@ func main() {
 		EnableMedia: enableMedia,
 	}
 	var directClient *direct.Client
+	var attestCtx context.Context
+	var attestCancel context.CancelFunc
 	if resolveDirectMode(*directFlag, *relayFlag) {
 		directClient = direct.New(direct.Options{OwnLogin: *ownLogin, Debug: *debug})
 		if err := directClient.Init(); err != nil {
@@ -136,6 +141,11 @@ func main() {
 			os.Exit(1)
 		}
 		srv.Direct = directClient
+		if *attestFlag {
+			attestCtx, attestCancel = context.WithCancel(context.Background())
+			defer attestCancel()
+			go directClient.RunDeviceAttestation(attestCtx)
+		}
 	}
 
 	// 监听端口；被占用时给出明确提示。
@@ -158,6 +168,11 @@ func main() {
 	if directClient != nil {
 		fmt.Printf("模式: 直连 api.freecode.sh（不依赖 freecode 桌面端）\n")
 		fmt.Printf("凭据来源: %s\n", directClient.CredentialSource())
+		if *attestFlag {
+			fmt.Printf("设备证明: 已启用（Windows TPM 2.0，启动后约 5 秒开始，之后每 10 分钟轮询）\n")
+		} else {
+			fmt.Printf("设备证明: 已关闭（--attest=false）\n")
+		}
 	} else {
 		fmt.Printf("配置文件: %s\n", config.Path())
 		if r, err := loader.Load(); err == nil {

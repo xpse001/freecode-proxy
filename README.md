@@ -9,7 +9,7 @@
 > - **统一入口**：把 freecode 的模型能力变成标准 Anthropic API 端点 `http://127.0.0.1:8787`，客户端只要把 base URL 指过来、API Key 随便填一个非空值即可接入。
 > - **免 API Key**：代理自身不持有凭证，每次请求都从 freecode 的本地配置读取中继地址与 `relayKey`，自动注入 `Authorization: Bearer <relayKey>`。
 > - **开箱即用的兼容处理**：模型名归一化（未知模型自动降级到默认模型）、会话 ID 自动派生（同一段对话归到同一会话）、base64 图片自动上传改写为 URL、配置热重读（freecode 重启换端口不用重启代理）。
-> - **直连模式（默认）**：不依赖 freecode 桌面端进程，解密复用 freecode 的 `session.json` 登录凭据（或 `--own-login` 用独立凭据文件），自己完成 DPoP 签名、机器指纹与令牌刷新，直接调用 `https://api.freecode.sh`。需要走 freecode 桌面端中继时加 `--relay`（或 `--direct=false` / `FREECODE_PROXY_DIRECT=0`）。
+> - **直连模式（默认）**：不依赖 freecode 桌面端进程，解密复用 freecode 的 `session.json` 登录凭据（或 `--own-login` 用独立凭据文件），自己完成 DPoP 签名、机器指纹与令牌刷新，直接调用 `https://api.freecode.sh`。Go 版还会在 Windows 上通过 TBS 直接访问本机 TPM 2.0，完成新版桌面端的设备证明（EK/AK + credential activation）。需要走 freecode 桌面端中继时加 `--relay`（或 `--direct=false` / `FREECODE_PROXY_DIRECT=0`）。
 > - **仅限本机使用**：默认只监听 `127.0.0.1`，不校验入站 API Key，**不要暴露到公网**。
 
 ```
@@ -35,7 +35,7 @@
 | `internal/model/` | 内置模型清单、模型名归一化 |
 | `internal/conversation/` | 会话 ID 派生与首次出现时间存储 |
 | `internal/media/` | base64 图片上传与改写（`Uploader` 接口：中继与直连两种实现） |
-| `internal/direct/` | 直连模式：凭据解密（DPAPI + OSCrypt v10）、DPoP 签名、机器指纹、令牌刷新与 API 客户端 |
+| `internal/direct/` | 直连模式：凭据解密（DPAPI + OSCrypt v10）、DPoP 签名、机器指纹、令牌刷新、API 客户端、TPM 2.0 设备证明（`attest.go`、`tpm.go`、`tpm_windows.go`） |
 | `internal/proxy/` | HTTP 处理器、路由与入站响应工具 |
 | `node/freecode-proxy.mjs` | 同功能的 Node.js 实现（零依赖，需要 Node），作为参考实现保留 |
 | `node/freecode-direct.mjs` | 直连模式的 Node.js 实现（含 `serve` 模式与 `--own-login` 设备码登录），Go 版直连的参考实现 |
@@ -45,13 +45,13 @@
 | `.gitignore` | 忽略 `dist/`、`.idea/`、`.screenshots/` |
 | `README.md` | 本说明 |
 
-两份实现的行为一致（路由、模型映射、会话 ID、图片改写、配置热重读、日志格式），任选其一运行即可。
+Go 版与 Node 参考实现的转发行为一致（路由、模型映射、会话 ID、图片改写、配置热重读、日志格式）。**TPM 设备证明只在 Go 版实现**；需要直连新版上游时请使用 Go 版可执行文件。
 
 ## 前置条件
 
 1. Go 版：无需任何运行时，直接运行 `dist/freecode-proxy.exe`。
 2. Node 版：Node.js ≥ 18（实测 v24.13.0），`node` 在 PATH 中。
-3. 直连模式（默认）：本机存在 freecode 的登录凭据（`%USERPROFILE%\.freecode\native\desktop\session.json`，即 freecode 登录过一次即可），**不需要** freecode 桌面端在运行。
+3. 直连模式（默认）：本机存在 freecode 的登录凭据（`%USERPROFILE%\.freecode\native\desktop\session.json`，即 freecode 登录过一次即可），**不需要** freecode 桌面端在运行。新版上游的设备证明需要 Windows 10/11、TPM 2.0（已在系统固件中启用）以及可访问的 TPM 基座服务（TBS）；`--attest=false` 可关闭证明，但上游启用设备门禁时会返回 `403 desktop_client_required`。
 4. 中继模式（`--relay`）：freecode 桌面端已安装并完成登录（未登录时中继不会就绪）。 https://freecode.sh
 
 ## 快速开始
@@ -65,6 +65,7 @@ rem 默认直连模式：不依赖 freecode 桌面端，直接调用 api.freecod
 dist\freecode-proxy.exe
 dist\freecode-proxy.exe --port 9000 --model freecode/muse-ember
 dist\freecode-proxy.exe --debug
+dist\freecode-proxy.exe --attest=false
 dist\freecode-proxy.exe --own-login
 
 rem 中继模式：转发到 freecode 桌面端的本机中继（需 freecode 正在运行）
@@ -81,6 +82,8 @@ start-freecode-proxy.cmd --relay --port 9000
 - 默认复用 freecode 的 `session.json`：用 Windows DPAPI 解出 Electron 的 `os_crypt` 密钥，再解密 `v10` 密文得到 `refreshToken` 与 DPoP 私钥；访问令牌过期时自动用 refresh token 换新令牌，轮换后的 refresh token 会重新加密写回 `session.json`（格式与 freecode 桌面端一致，桌面端仍可正常读取）。
 - `--own-login` 改用独立凭据文件 `%USERPROFILE%\.freecode-direct\credentials.json`（由 `node node\freecode-direct.mjs login --own-login` 通过设备码登录生成），不读写 freecode 的 `session.json`。
 - 机器身份头（`x-freecode-machine-identity`）按与 freecode 相同的算法在本机采集生成（MachineGuid、主板/BIOS/CPU 信息、MAC、主机名等），`--debug` 会打印 `quality` 与组件名（不含凭据）。
+- 设备证明（Windows，默认开启）：启动约 5 秒后以及之后每 10 分钟调用 `POST /v1/alpha/device-attestation/poll`。当服务端返回 `checkId` 时，Go 代码经 `tbs.dll` 直接向 TPM 2.0 发送命令：读取/创建 EK，创建受限 ECDSA P-256 AK，把 `{kind:"tpm2", ekCertChain, akPublic}` 发给 `challenge`，在 TPM 内执行 `StartAuthSession → PolicySecret(ENDORSEMENT) → ActivateCredential` 解出 32 字节秘密，再提交给 `verify`。失败时按协议向 `result` 上报 `failure` / `unavailable`。私钥和 AK auth 值不出 TPM；`--debug` 日志只显示证书链级数与算法名。
+- 如果上游在推理请求上返回 `403` 且错误码是 `desktop_client_required`，代理会立即补做一次 `poll → challenge → verify`；只有证明被接受才自动重试原推理请求一次。若 `poll` 返回 `checkId:null`，说明服务端没有给当前会话下发证明任务，通常是该登录会话不是新版桌面端登录产生的（或已被服务端标记），需要先用最新版官方桌面端重新登录。
 - 直连模式下 `/v1/models` 与默认模型来自 `GET /api/workspace/funded-models`（60 秒缓存），图片改写走 `HEAD/PUT /api/workspace/native-model-media`。
 - 直连模式仅支持读取已有凭据，不包含设备码登录流程；需要重新登录时用 Node 版 `node node\freecode-direct.mjs login --own-login`。
 - 切回中继模式：`--relay`、`--direct=false` 或环境变量 `FREECODE_PROXY_DIRECT=0`。
@@ -273,6 +276,7 @@ console.log(msg.content[0].text)
 | `--direct` | 开 | 直连模式（默认开启）：不依赖 freecode 桌面端，直接调用 `api.freecode.sh`；`--direct=false` 切回中继模式 |
 | `--relay` | 关 | 中继模式：转发到 freecode 桌面端的本机中继（等同 `--direct=false`） |
 | `--own-login` | 关 | 直连模式下使用独立凭据文件 `~/.freecode-direct/credentials.json` |
+| `--attest` | 开 | 直连模式下启用 Windows TPM 设备证明；`--attest=false` 关闭 |
 | `--debug` | 关 | 直连模式打印调试日志（不含凭据） |
 | `--version` | — | 显示版本号 |
 | `-h`, `--help` | — | 帮助 |
@@ -286,6 +290,7 @@ console.log(msg.content[0].text)
 | `FREECODE_PROXY_MODEL` | 同 `--model` |
 | `FREECODE_PROXY_MEDIA` | 设为 `0` 关闭图片上传改写 |
 | `FREECODE_PROXY_DIRECT` | 设为 `0` 切回中继模式（默认直连） |
+| `FREECODE_PROXY_ATTEST` | 设为 `0` 关闭直连模式的 TPM 设备证明（默认开启） |
 | `FREECODE_PROXY_CONFIG` | 手动指定 freecode 配置文件路径（仅中继模式） |
 | `FREECODE_HOME` | freecode 数据根目录，覆盖默认的 `~/.freecode/native` |
 
@@ -308,6 +313,7 @@ console.log(msg.content[0].text)
 | 直连启动报 `解密 freecode session 失败` | 先启动 freecode 桌面端登录一次，或改用 `node node\freecode-direct.mjs login --own-login` 生成独立凭据后加 `--own-login`；需要中继模式请加 `--relay` |
 | 直连报 `刷新令牌失败: HTTP 400/401` | 登录已过期或被桌面端重新登录覆盖；重新登录 freecode 或重新生成独立凭据 |
 | 直连报 `直连 api.freecode.sh 失败` | 检查网络能否访问 `https://api.freecode.sh`；加 `--debug` 查看请求路径 |
+| 直连 `/v1/messages` 报 `403 desktop_client_required` | 上游启用了新版桌面端设备门禁。确认代理为含 TPM 实现的 Go 版且未加 `--attest=false`，运行 `freecode-proxy.exe --debug` 看 `[attest]` 日志：若 `poll` 返回 `checkId:null`，用最新版官方桌面端重新登录后再启动代理；若报 TPM/TBS 错误，检查设备管理器中的 TPM 2.0 与 Windows 的 TPM 基座服务 |
 | `端口 8787 已被占用` | 换端口：`--port 9000` |
 | 日志出现 `[model] xxx -> freecode/free` | 模型名不在白名单，已被降级；改用上表 id |
 | 日志出现 `[media] 上传失败，保留 base64` | 图片上传失败，请求仍会继续，可忽略或加 `FREECODE_PROXY_MEDIA=0` |
@@ -321,3 +327,4 @@ console.log(msg.content[0].text)
 - 代理日志会输出 `relayKey` 的掩码（首 6 位 + 末 4 位），请勿把完整日志发到外部。
 - 直连模式会读写 freecode 的登录凭据（`session.json` 或 `~/.freecode-direct/credentials.json`），`--debug` 日志只打印请求方法与 URL，不打印令牌与私钥；请勿把凭据文件发给他人。
 - 直连模式复用 freecode 账号额度，仅建议个人在本机使用，注意遵守 FreeCode 服务条款，不要公开分发或用于多账号共享。
+- TPM 设备证明目前仅支持 Windows；非 Windows 平台会以 `unavailable` 上报，不能通过依赖设备证明的 `desktop_client_required` 门禁。

@@ -27,7 +27,7 @@ const (
 	// ClientID 是 OAuth 客户端 ID。
 	ClientID = "freecode-cli"
 	// ReleaseVersion 是客户端版本号，写入 user-agent 与 x-freecode-version。
-	ReleaseVersion = "0.1.0-rc.2037"
+	ReleaseVersion = "0.1.0-rc.2045"
 )
 
 // DpopJWK 是凭据里保存的 DPoP 私钥（ECDSA P-256 JWK）。
