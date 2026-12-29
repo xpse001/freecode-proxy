@@ -211,19 +211,3 @@ func (c *Client) RunDeviceAttestation(ctx context.Context) {
 		timer.Reset(pollInterval)
 	}
 }
-
-// attestOnForbidden reacts to the upstream gate that says a real desktop
-// client is required. It returns true only when a fresh proof was accepted.
-func (c *Client) attestOnForbidden(ctx context.Context) bool {
-	attemptCtx, cancel := context.WithTimeout(ctx, 50*time.Second)
-	defer cancel()
-	algorithm, err := c.AttestDevice(attemptCtx)
-	if err != nil {
-		if c.debug && !errors.Is(err, ErrAttestationNotRequested) {
-			log.Printf("[attest] 403 后补做设备证明失败: %v", err)
-		}
-		return false
-	}
-	log.Printf("[attest] 403 后补做设备证明通过 (algorithm=%s)", algorithm)
-	return true
-}

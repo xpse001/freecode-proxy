@@ -389,37 +389,45 @@ func (c *Client) do(ctx context.Context, method, pathname string, body []byte, c
 }
 
 // Messages 调用 /api/workspace/inference/v1/messages，返回上游响应（调用方负责关闭 Body）。
+//
+// 新版上游的 desktop_client_required 门禁检查的是请求是否采用桌面引擎的
+// 可恢复推理协议（引擎 User-Agent、resumable/inference-progress 头、gzip +
+// freecode_attempt 封装），与 TPM 设备证明无关。因此这里始终按引擎格式发送，
+// 并把 NDJSON 进度包络解码回最终的 Anthropic JSON / SSE 响应。
 func (c *Client) Messages(ctx context.Context, body map[string]any, conversation string, createdAt int64) (*http.Response, error) {
-	payload, err := json.Marshal(body)
+	attemptID := randomUUID()
+	attemptAt := c.clock.now().UnixMilli()
+	payload, err := encodeAttemptBody(body, attemptID, attemptAt)
 	if err != nil {
 		return nil, err
 	}
 	headers := map[string]string{
+		"user-agent":                         engineUserAgent,
 		"x-freecode-conversation":            conversation,
 		"x-freecode-conversation-created-at": strconv.FormatInt(createdAt, 10),
 		"x-freecode-surface":                 "desktop",
+		"x-freecode-attention":               "away",
 		"x-freecode-desktop-funded-catalog":  "1",
+		"x-freecode-inference-progress":      "1",
+		"accept-encoding":                    "identity",
+		"x-freecode-resumable":               "1",
+		"x-freecode-resume-id":               attemptID,
+		"x-freecode-resume-protocol":         "2",
+		"x-freecode-resume-created-at":       strconv.FormatInt(attemptAt, 10),
+		"content-encoding":                   "gzip",
 	}
 	resp, err := c.do(ctx, http.MethodPost, messagesPath, payload, "application/json", headers)
-	if err != nil || resp.StatusCode != http.StatusForbidden {
-		return resp, err
+	if err != nil {
+		return nil, err
 	}
-	// Newer servers gate inference on a TPM-backed desktop device proof. When
-	// that gate fires, run the proof exchange once and resend if it succeeded.
-	head, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	resp.Body.Close()
-	if !bytes.Contains(head, []byte(`"desktop_client_required"`)) {
-		resp.Body = io.NopCloser(bytes.NewReader(head))
-		return resp, nil
+	decoded, err := decodeInferenceProgress(resp)
+	if err != nil {
+		if c.debug {
+			log.Printf("[direct] 推理进度包络解码失败: %v", err)
+		}
+		return nil, err
 	}
-	if c.debug {
-		log.Printf("[attest] 上游返回 desktop_client_required，尝试现场完成设备证明")
-	}
-	if !c.attestOnForbidden(ctx) {
-		resp.Body = io.NopCloser(bytes.NewReader(head))
-		return resp, nil
-	}
-	return c.do(ctx, http.MethodPost, messagesPath, payload, "application/json", headers)
+	return decoded, nil
 }
 
 // FundedModels 返回当前账号可用的模型清单与默认模型（60 秒缓存）。

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -351,7 +352,7 @@ func TestHandleMessages(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("code = %d, body = %s", rec.Code, rec.Body.String())
 		}
-		if ct := rec.Header().Get("content-type"); ct != "text/event-stream" {
+		if ct := rec.Header().Get("content-type"); !strings.HasPrefix(ct, "text/event-stream") {
 			t.Errorf("content-type = %q", ct)
 		}
 		if rec.Header().Get("X-Freecode-Request-Id") != "req-123" {
@@ -498,9 +499,19 @@ func TestDirectMode(t *testing.T) {
 		case "/api/workspace/inference/v1/messages":
 			gotHeaders = req.Header.Clone()
 			raw, _ := io.ReadAll(req.Body)
-			gotBody, _ = decodeObject(raw)
-			w.Header().Set("content-type", "text/event-stream")
-			w.Header().Set("X-Freecode-Request-Id", "req-direct")
+			plain := raw
+			if req.Header.Get("content-encoding") == "gzip" {
+				if zr, err := gzip.NewReader(bytes.NewReader(raw)); err == nil {
+					plain, _ = io.ReadAll(zr)
+					zr.Close()
+				}
+			}
+			gotBody, _ = decodeObject(plain)
+			// 与真实上游一致：外层是 NDJSON 进度包络，最终 SSE 响应出现在终态记录之后。
+			w.Header().Set("content-type", "application/vnd.freecode.inference-progress")
+			w.Header().Set("X-Freecode-Request-Id", "mdl_outer")
+			io.WriteString(w, "{\"queued\":false}\n")
+			io.WriteString(w, `{"status":200,"headers":[["cache-control","no-store"],["content-type","text/event-stream; charset=utf-8"],["x-freecode-request-id","req-direct"],["x-freecode-trace-id","trc-direct"]]}`+"\n")
 			io.WriteString(w, "data: {\"type\":\"message_stop\"}\n\n")
 		default:
 			t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
@@ -521,7 +532,7 @@ func TestDirectMode(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("code = %d, body = %s", rec.Code, rec.Body.String())
 		}
-		if ct := rec.Header().Get("content-type"); ct != "text/event-stream" {
+		if ct := rec.Header().Get("content-type"); !strings.HasPrefix(ct, "text/event-stream") {
 			t.Errorf("content-type = %q", ct)
 		}
 		if rec.Header().Get("X-Freecode-Request-Id") != "req-direct" {
@@ -535,6 +546,16 @@ func TestDirectMode(t *testing.T) {
 		}
 		if gotHeaders.Get("dpop") == "" {
 			t.Error("upstream dpop header is empty")
+		}
+		if got := gotHeaders.Get("user-agent"); got != "opencode/latest/2.5.1/cli" {
+			t.Errorf("upstream user-agent = %q", got)
+		}
+		if gotHeaders.Get("x-freecode-resumable") != "1" || gotHeaders.Get("x-freecode-inference-progress") != "1" ||
+			gotHeaders.Get("x-freecode-resume-protocol") != "2" || gotHeaders.Get("x-freecode-resume-id") == "" || gotHeaders.Get("content-encoding") != "gzip" {
+			t.Errorf("upstream engine headers missing: %v", gotHeaders)
+		}
+		if rec.Header().Get("X-Freecode-Trace-Id") != "trc-direct" {
+			t.Errorf("X-Freecode-Trace-Id = %q", rec.Header().Get("X-Freecode-Trace-Id"))
 		}
 		if got := gotHeaders.Get("x-freecode-surface"); got != "desktop" {
 			t.Errorf("x-freecode-surface = %q", got)

@@ -1,6 +1,7 @@
 package direct
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -534,9 +535,39 @@ func TestClientMessagesRefreshAndRetry(t *testing.T) {
 			if err := checkDpopProof(req.Header.Get("dpop"), apiSrv.URL+messagesPath, "POST", sha256b64url("at_2"), pub); err != nil {
 				t.Errorf("messages dpop proof: %v", err)
 			}
-			body, _ := io.ReadAll(req.Body)
-			if !strings.Contains(string(body), `"model":"freecode/free"`) {
-				t.Errorf("request body = %s", body)
+			if got := req.Header.Get("user-agent"); got != engineUserAgent {
+				t.Errorf("user-agent = %q, want %q", got, engineUserAgent)
+			}
+			if req.Header.Get("x-freecode-resumable") != "1" || req.Header.Get("x-freecode-inference-progress") != "1" {
+				t.Errorf("resumable/progress headers = %q / %q", req.Header.Get("x-freecode-resumable"), req.Header.Get("x-freecode-inference-progress"))
+			}
+			resumeID := req.Header.Get("x-freecode-resume-id")
+			resumeAt := req.Header.Get("x-freecode-resume-created-at")
+			if resumeID == "" || req.Header.Get("x-freecode-resume-protocol") != "2" || resumeAt == "" {
+				t.Errorf("resume headers id=%q protocol=%q created-at=%q", resumeID, req.Header.Get("x-freecode-resume-protocol"), resumeAt)
+			}
+			if req.Header.Get("content-encoding") != "gzip" {
+				t.Errorf("content-encoding = %q", req.Header.Get("content-encoding"))
+			}
+			zr, zerr := gzip.NewReader(req.Body)
+			if zerr != nil {
+				t.Fatalf("request body is not gzip: %v", zerr)
+			}
+			body, _ := io.ReadAll(zr)
+			zr.Close()
+			var sent struct {
+				Model           string `json:"model"`
+				FreecodeAttempt struct {
+					ID          string `json:"id"`
+					Protocol    int    `json:"protocol"`
+					CreatedAtMS int64  `json:"created_at_ms"`
+				} `json:"freecode_attempt"`
+			}
+			if jerr := json.Unmarshal(body, &sent); jerr != nil {
+				t.Fatalf("request body JSON: %v (%s)", jerr, body)
+			}
+			if sent.Model != "freecode/free" || sent.FreecodeAttempt.ID != resumeID || sent.FreecodeAttempt.Protocol != 2 || sent.FreecodeAttempt.CreatedAtMS == 0 {
+				t.Errorf("request envelope = %+v (header id=%q)", sent, resumeID)
 			}
 			w.Header().Set("content-type", "text/event-stream")
 			io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
