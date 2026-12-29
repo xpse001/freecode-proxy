@@ -1,0 +1,6 @@
+# 构建产物
+dist/
+
+# IDE / 本地临时文件
+.idea/
+.screenshots/
