@@ -1,4 +1,4 @@
-# freecode-proxy 接入说明 （本项目不再推荐使用,后续不再更新 https://github.com/xpse001/freecode-proxy/issues/1）
+# freecode-proxy 接入说明 【本项目不再推荐使用,后续不再更新 https://github.com/xpse001/freecode-proxy/issues/1 】
 
 > [!IMPORTANT]
 > **这个项目是干什么的**
